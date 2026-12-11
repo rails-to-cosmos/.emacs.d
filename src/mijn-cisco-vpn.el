@@ -41,9 +41,10 @@
   (mijn-cisco-vpn--ensure-program)
   (completing-read "Cisco VPN host: " (mijn-cisco-vpn--hosts) nil t))
 
-(defun mijn-cisco-vpn-connect (host)
-  "Connect to Cisco VPN HOST, prompting for the password when requested.
-Other Cisco prompts can be answered in the process buffer.
+(defun mijn-cisco-vpn-connect (host &optional setup)
+  "Connect to Cisco VPN HOST in a Comint buffer.
+By default, Comint prompts for the password when Cisco requests it.
+When SETUP is non-nil, call it in the Comint buffer before starting the process.
 Return the process buffer."
   (interactive (list (mijn-cisco-vpn--read-host)))
   (mijn-cisco-vpn--ensure-program)
@@ -52,6 +53,11 @@ Return the process buffer."
   (let ((buffer (get-buffer-create "*Cisco VPN*")))
     (when (process-live-p (get-buffer-process buffer))
       (user-error "A Cisco VPN command is already running"))
+    (with-current-buffer buffer
+      (comint-mode)
+      (kill-local-variable 'comint-output-filter-functions)
+      (when setup
+        (funcall setup)))
     (let ((default-directory (expand-file-name "~/")))
       (make-comint-in-buffer "Cisco VPN" buffer mijn-cisco-vpn-program nil
                              "connect" host))

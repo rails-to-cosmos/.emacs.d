@@ -3,6 +3,101 @@
 (require 'ert)
 (require 'wrike)
 
+(ert-deftest wrike-connect-vpn-uses-environment-and-answers-okta-prompt ()
+  (let ((process-environment (copy-sequence process-environment))
+        sent)
+    (setenv "WRIKE_WG_LOGIN" "env-user")
+    (setenv "WRIKE_WG_PASSWORD" "env-password")
+    (with-temp-buffer
+      (comint-mode)
+      (wrike-connect--setup-vpn-prompts)
+      (should-not (memq #'comint-watch-for-password-prompt
+                        comint-output-filter-functions))
+      (should-not (memq t comint-output-filter-functions))
+      (should (equal comint-output-filter-functions
+                     (delete-dups (copy-sequence comint-output-filter-functions))))
+      (cl-letf (((symbol-function 'get-buffer-process) (lambda (&optional _) 'vpn))
+                ((symbol-function 'process-send-string)
+                 (lambda (_process input) (push input sent)))
+                ((symbol-function 'read-string) (lambda (&rest _) (error "Unexpected login prompt")))
+                ((symbol-function 'read-passwd) (lambda (&rest _) (error "Unexpected password prompt"))))
+        (wrike-connect--vpn-prompt-filter "User")
+        (wrike-connect--vpn-prompt-filter "name: [default]\r")
+        (wrike-connect--vpn-prompt-filter "Password:")
+        (wrike-connect--vpn-prompt-filter
+         "Enter a passcode to continue. To verify with something else enter: '1' for Okta Verify Push.\nAn")
+        (wrike-connect--vpn-prompt-filter "swer: ")))
+    (should (equal (nreverse sent) '("env-user\n" "env-password\n" "1\n")))))
+
+(ert-deftest wrike-connect-vpn-prompts-for-empty-environment-values ()
+  (let ((process-environment (copy-sequence process-environment))
+        sent)
+    (setenv "WRIKE_WG_LOGIN" "")
+    (setenv "WRIKE_WG_PASSWORD" "")
+    (with-temp-buffer
+      (comint-mode)
+      (wrike-connect--setup-vpn-prompts)
+      (cl-letf (((symbol-function 'get-buffer-process) (lambda (&optional _) 'vpn))
+                ((symbol-function 'process-send-string)
+                 (lambda (_process input) (push input sent)))
+                ((symbol-function 'read-string) (lambda (&rest _) "typed-user"))
+                ((symbol-function 'read-passwd) (lambda (&rest _) "typed-password")))
+        (wrike-connect--vpn-prompt-filter "Username: [default]")
+        (wrike-connect--vpn-prompt-filter "Password:")
+        (wrike-connect--vpn-prompt-filter "Answer:")))
+    (should (equal (nreverse sent) '("typed-user\n" "typed-password\n" "1\n")))))
+
+(ert-deftest wrike-connect-vpn-answers-live-comint-prompts ()
+  (let* ((dir (make-temp-file "wrike-vpn-test-" t))
+         (mijn-cisco-vpn-program (expand-file-name "fake-vpn" dir))
+         (output-file (expand-file-name "answers" dir))
+         (process-environment (copy-sequence process-environment))
+         buffer)
+    (unwind-protect
+        (progn
+          (with-temp-file mijn-cisco-vpn-program
+            (insert "#!/bin/sh\n"
+                    "printf 'Username: [default]'\n"
+                    "IFS= read -r login\n"
+                    "stty -echo\n"
+                    "printf 'Password:'\n"
+                    "IFS= read -r password\n"
+                    "stty echo\n"
+                    "printf '\\nAnswer:'\n"
+                    "IFS= read -r answer\n"
+                    "printf '%s\\n%s\\n%s\\n' \"$login\" \"$password\" \"$answer\" > \"$WRIKE_VPN_TEST_OUTPUT\"\n"))
+          (set-file-modes mijn-cisco-vpn-program #o700)
+          (setenv "WRIKE_WG_LOGIN" "env-user")
+          (setenv "WRIKE_WG_PASSWORD" "env-password")
+          (setenv "WRIKE_VPN_TEST_OUTPUT" output-file)
+          (cl-letf (((symbol-function 'pop-to-buffer) #'ignore))
+            (setq buffer (mijn-cisco-vpn-connect "EU" #'wrike-connect--setup-vpn-prompts)))
+          (let ((process (get-buffer-process buffer))
+                (deadline (+ (float-time) 5)))
+            (while (and (process-live-p process) (< (float-time) deadline))
+              (accept-process-output process 0.1)))
+          (should (file-exists-p output-file))
+          (should (equal (with-temp-buffer
+                           (insert-file-contents output-file)
+                           (buffer-string))
+                         "env-user\nenv-password\n1\n"))
+          (with-current-buffer buffer
+            (should-not (string-match-p "env-password" (buffer-string))))
+          (with-temp-file mijn-cisco-vpn-program
+            (insert "#!/bin/sh\nprintf 'done\\n'\n"))
+          (cl-letf (((symbol-function 'pop-to-buffer) #'ignore))
+            (setq buffer (mijn-cisco-vpn-connect "EU")))
+          (with-current-buffer buffer
+            (should-not (memq #'wrike-connect--vpn-prompt-filter
+                              comint-output-filter-functions))))
+      (when (buffer-live-p buffer)
+        (when-let* ((process (get-buffer-process buffer)))
+          (set-process-query-on-exit-flag process nil)
+          (when (process-live-p process)
+            (delete-process process)))
+        (kill-buffer buffer))
+      (delete-directory dir t))))
+
 (ert-deftest wrike-token-refresh-env-preserves-other-lines ()
   (let* ((dir (make-temp-file "wrike-token-test-" t))
          (file (expand-file-name ".env" dir))

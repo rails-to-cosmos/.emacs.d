@@ -359,19 +359,63 @@ With prefix argument RECONFIGURE, choose the GUI/terminal profile again."
       (run-with-idle-timer 0.1 nil #'wrike-connect--refresh)
     (message "Cisco VPN is not connected; skipping Wrike token refresh")))
 
+(defvar-local wrike-connect--vpn-prompt-step 0)
+(defvar-local wrike-connect--vpn-prompt-output "")
+
+(defun wrike-connect--vpn-prompt-filter (output)
+  "Answer the Cisco VPN prompts found in OUTPUT."
+  (setq wrike-connect--vpn-prompt-output
+        (let ((combined (concat wrike-connect--vpn-prompt-output
+                                (replace-regexp-in-string "\r" "" output))))
+          (substring combined (max 0 (- (length combined) 1024)))))
+
+  (when-let* ((process (get-buffer-process (current-buffer)))
+              (answer (pcase wrike-connect--vpn-prompt-step
+                        (0 (when (string-match-p "Username:" wrike-connect--vpn-prompt-output)
+                             (let ((login (getenv "WRIKE_WG_LOGIN")))
+                               (if (and login (not (string-empty-p login)))
+                                   login
+                                 (read-string "Wrike VPN login (blank for default): ")))))
+                        (1 (when (string-match-p "Password:" wrike-connect--vpn-prompt-output)
+                             (let ((password (getenv "WRIKE_WG_PASSWORD")))
+                               (if (and password (not (string-empty-p password)))
+                                   password
+                                 (read-passwd "Wrike VPN password: ")))))
+                        (2 (when (string-match-p "Answer:" wrike-connect--vpn-prompt-output)
+                             "1")))))
+
+    (setq wrike-connect--vpn-prompt-output "")
+    (cl-incf wrike-connect--vpn-prompt-step)
+    (process-send-string process (concat answer "\n"))))
+
+(defun wrike-connect--setup-vpn-prompts ()
+  "Install Wrike's Cisco VPN prompt handler in the current Comint buffer."
+  (setq-local wrike-connect--vpn-prompt-step 0
+              wrike-connect--vpn-prompt-output ""
+              comint-output-filter-functions
+              (cl-remove-duplicates
+               (cl-remove #'comint-watch-for-password-prompt
+                          (append (cl-remove t comint-output-filter-functions)
+                                  (default-value 'comint-output-filter-functions)))
+               :test #'eq))
+  (add-hook 'comint-output-filter-functions #'wrike-connect--vpn-prompt-filter t t))
+
 ;;;###autoload
 (defun wrike-connect (host)
   "Connect to Cisco VPN HOST and then refresh Wrike tokens.
 HOST is ignored when the VPN is already connected; in that case the
 token refresh starts right away.  Otherwise the refresh starts once the
-Cisco Secure Client command finishes and reports a connected tunnel."
+Cisco Secure Client command finishes and reports a connected tunnel.
+Nonempty WRIKE_WG_LOGIN and WRIKE_WG_PASSWORD environment variables answer
+the first two VPN prompts; missing values are requested interactively.
+The Okta Verify Push choice is always answered with 1."
   (interactive
    (list (unless (mijn-cisco-vpn-connected-p) (mijn-cisco-vpn--read-host))))
   (if (mijn-cisco-vpn-connected-p)
       (progn
         (message "Cisco VPN already connected")
         (wrike-connect--refresh))
-    (let* ((buffer (mijn-cisco-vpn-connect host))
+    (let* ((buffer (mijn-cisco-vpn-connect host #'wrike-connect--setup-vpn-prompts))
            (process (get-buffer-process buffer)))
       (unless process
         (user-error "Cisco VPN process did not start"))
