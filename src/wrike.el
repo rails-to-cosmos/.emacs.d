@@ -400,6 +400,13 @@ With prefix argument RECONFIGURE, choose the GUI/terminal profile again."
                :test #'eq))
   (add-hook 'comint-output-filter-functions #'wrike-connect--vpn-prompt-filter t t))
 
+(defun wrike-connect--read-host ()
+  "Return the configured VPN region or prompt for a Cisco host."
+  (let ((region (getenv "WRIKE_WG_REGION")))
+    (if (and region (not (string-empty-p region)))
+        region
+      (mijn-cisco-vpn--read-host))))
+
 ;;;###autoload
 (defun wrike-connect (host)
   "Connect to Cisco VPN HOST and then refresh Wrike tokens.
@@ -408,9 +415,10 @@ token refresh starts right away.  Otherwise the refresh starts once the
 Cisco Secure Client command finishes and reports a connected tunnel.
 Nonempty WRIKE_WG_LOGIN and WRIKE_WG_PASSWORD environment variables answer
 the first two VPN prompts; missing values are requested interactively.
+Nonempty WRIKE_WG_REGION selects the Cisco host without prompting.
 The Okta Verify Push choice is always answered with 1."
   (interactive
-   (list (unless (mijn-cisco-vpn-connected-p) (mijn-cisco-vpn--read-host))))
+   (list (unless (mijn-cisco-vpn-connected-p) (wrike-connect--read-host))))
   (if (mijn-cisco-vpn-connected-p)
       (progn
         (message "Cisco VPN already connected")
