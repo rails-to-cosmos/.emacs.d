@@ -60,3 +60,4 @@ eglot-java-eclipse-jdt-cache
 .agnostic-llm/
 *.eld
 *#
+__pycache__

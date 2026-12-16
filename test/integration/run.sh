@@ -29,7 +29,7 @@ echo "Strict:   $STRICT"
 echo "Fresh:    $FRESH"
 echo
 
-declare -A RESULT
+RESULT=()
 fail=0
 
 for v in "${VERSIONS[@]}"; do
@@ -56,19 +56,25 @@ for v in "${VERSIONS[@]}"; do
   fi
 
   if "$ENGINE" run "${run_args[@]}" "$img"; then
-    RESULT[$v]=PASS
+    result=PASS
   else
-    RESULT[$v]=FAIL
+    result=FAIL
     fail=1
   fi
+  # Repeated versions share the latest result in the summary.
+  for i in "${!VERSIONS[@]}"; do
+    if [[ ${VERSIONS[i]} == "$v" ]]; then
+      RESULT[i]=$result
+    fi
+  done
   echo
 done
 
 echo "############################################################"
 echo "# Summary"
 echo "############################################################"
-for v in "${VERSIONS[@]}"; do
-  printf "  Emacs %-6s %s\n" "$v" "${RESULT[$v]}"
+for i in "${!VERSIONS[@]}"; do
+  printf "  Emacs %-6s %s\n" "${VERSIONS[i]}" "${RESULT[i]}"
 done
 
 exit "$fail"

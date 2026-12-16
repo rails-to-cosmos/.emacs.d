@@ -1,11 +1,18 @@
 import importlib.machinery
+import importlib.util
 from pathlib import Path
+import sys
 import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
-pipeline = importlib.machinery.SourceFileLoader('package_update', str(Path(__file__).resolve().parents[1] / 'scripts/package-update')).load_module()
+loader = importlib.machinery.SourceFileLoader(
+    'package_update', str(Path(__file__).resolve().parents[1] / 'scripts/package-update'))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+pipeline = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = pipeline
+loader.exec_module(pipeline)
 
 
 class SecurityTests(unittest.TestCase):

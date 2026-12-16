@@ -173,10 +173,6 @@ directly (not through `call-interactively', which would overwrite
 
 (setq create-lockfiles nil)
 
-;; (use-package git-browse
-;;   :bind ("C-c g" . git-browse-current-line)
-;;   :quelpa (git-browse :fetcher github :repo "rails-to-cosmos/git-browse"))
-
 (defun my/join-region-into-one-line (beg end)
   "Join lines in the active region into one line and add it to the kill ring."
   (interactive "r")
