@@ -183,6 +183,10 @@
   :ensure t
   :config (makeel-mode-line-mode 1))
 
+(up wasm-runtime
+  :pin "rails-to-cosmos"
+  :ensure t)
+
 (up table-view
   :config (progn
             (require 'table-view-csv)
