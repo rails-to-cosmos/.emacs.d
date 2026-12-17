@@ -36,6 +36,22 @@
   (unless (file-executable-p mijn-cisco-vpn-program)
     (user-error "Cisco Secure Client CLI not found: %s" mijn-cisco-vpn-program)))
 
+(defun mijn-cisco-vpn-disconnect ()
+  "Disconnect Cisco Secure Client and verify that the tunnel is down."
+  (interactive)
+  (mijn-cisco-vpn--ensure-program)
+  (let* ((default-directory (expand-file-name "~/"))
+         (status (call-process mijn-cisco-vpn-program nil nil nil "disconnect"))
+         (state (mijn-cisco-vpn--state))
+         (retries 5))
+    (while (and (> retries 0) (equal state "Disconnecting"))
+      (sleep-for 0.2)
+      (setq retries (1- retries)
+            state (mijn-cisco-vpn--state)))
+    (unless (equal state "Disconnected")
+      (user-error "Cisco VPN disconnect returned %s, state is %s"
+                  status (or state "unknown")))))
+
 (defun mijn-cisco-vpn--read-host ()
   "Prompt for one of the hosts saved in Cisco Secure Client."
   (mijn-cisco-vpn--ensure-program)

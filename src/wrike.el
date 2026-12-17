@@ -275,6 +275,7 @@
 ;;;###autoload
 (defun wrike-token-refresh (&optional reconfigure)
   "Interactively refresh Wrike tokens and update the environment.
+Declining a token page skips entry and keeps any saved value.
 With prefix argument RECONFIGURE, choose the GUI/terminal profile again."
   (interactive "P")
   (let* ((config (wrike-token-refresh--json-file wrike-token-refresh-config-file))
@@ -296,30 +297,31 @@ With prefix argument RECONFIGURE, choose the GUI/terminal profile again."
              (old (gethash key current))
              (status (wrike-token-refresh--status token state)))
         (wrike-token-refresh--show-token token status)
-        (when (y-or-n-p (format "Open %s token page? " (nth 2 token)))
-          (browse-url (nth 4 token)))
-        (let* ((entered (read-passwd
-                         (format "%s (blank keeps existing%s): " key
-                                 (if old "" "; required"))))
-               (new (if (string= key "WRIKE_PAT")
-                        (string-trim entered)
-                      entered))
+        (let* ((open (y-or-n-p (format "Open %s token page? " (nth 2 token))))
+               (entered (if open
+                            (progn
+                              (browse-url (nth 4 token))
+                              (read-passwd (format "%s (%s): " key
+                                                   (if old "blank keeps existing" "required"))))
+                          ""))
+               (new (if (string= key "WRIKE_PAT") (string-trim entered) entered))
                (value (if (string-empty-p new) old new)))
-          (unless (and value (not (string-empty-p value)))
-            (user-error "%s is required; nothing was written" key))
-          (puthash key value resolved)
-          (when (not (string-empty-p new))
-            (puthash key (wrike-token-refresh--quote new) updates)
-            (push (cons id new) records))
-          (when (and (string-empty-p new) (wrike-token-refresh--jwt-claims value))
-            (push (cons id value) records)))))
+          (if (or (null value) (string-empty-p value))
+              (when open
+                (user-error "%s is required; nothing was written" key))
+            (puthash key value resolved)
+            (unless (string-empty-p new)
+              (puthash key (wrike-token-refresh--quote new) updates))
+            (when (or (not (string-empty-p new)) (wrike-token-refresh--jwt-claims value))
+              (push (cons id value) records))))))
     (dolist (pair wrike-token-refresh--auto-vars)
       (let ((key (car pair)) (value (cdr pair)))
         (puthash key (or (gethash key current) value) resolved)
         (unless (gethash key current)
           (puthash key (wrike-token-refresh--quote value) updates))))
-    (puthash "ANTHROPIC_AUTH_TOKEN" (gethash "AI_PROXY_ACCESS_TOKEN" resolved) resolved)
-    (puthash "ANTHROPIC_AUTH_TOKEN" "${AI_PROXY_ACCESS_TOKEN}" updates)
+    (when-let* ((proxy (gethash "AI_PROXY_ACCESS_TOKEN" resolved)))
+      (puthash "ANTHROPIC_AUTH_TOKEN" proxy resolved)
+      (puthash "ANTHROPIC_AUTH_TOKEN" "${AI_PROXY_ACCESS_TOKEN}" updates))
     (maphash (lambda (_ _) (cl-incf count)) updates)
     (unless (y-or-n-p (format "Write %d variable%s to %s? "
                               count (if (= count 1) "" "s") file))
@@ -354,10 +356,45 @@ With prefix argument RECONFIGURE, choose the GUI/terminal profile again."
     (quit (message "Wrike token refresh cancelled"))
     (error (message "Wrike token refresh failed: %s" (error-message-string err)))))
 
-(defun wrike-connect--after-vpn ()
-  (if (mijn-cisco-vpn-connected-p)
-      (run-with-idle-timer 0.1 nil #'wrike-connect--refresh)
-    (message "Cisco VPN is not connected; skipping Wrike token refresh")))
+(defvar wrike-connect--process nil
+  "Cisco command started by the current Wrike connection attempt.")
+
+(defvar wrike-connect--refresh-timer nil
+  "Pending token refresh for the current Wrike connection attempt.")
+
+(defun wrike-connect--after-vpn (process _event)
+  (when (and (eq process wrike-connect--process)
+             (not (process-live-p process)))
+    (setq wrike-connect--process nil)
+    (if (and (eq (process-status process) 'exit)
+             (zerop (process-exit-status process))
+             (mijn-cisco-vpn-connected-p))
+        (setq wrike-connect--refresh-timer
+              (run-with-idle-timer
+               0.1 nil (lambda ()
+                         (setq wrike-connect--refresh-timer nil)
+                         (wrike-connect--refresh))))
+      (message "Cisco VPN connection failed. See *Cisco VPN* for details"))))
+
+(defun wrike-connect--reset ()
+  "Cancel the previous Wrike attempt and disconnect before starting over."
+  (let ((buffer (get-buffer "*Cisco VPN*"))
+        (previous wrike-connect--process))
+    (when (and buffer (process-live-p (get-buffer-process buffer))
+               (not (eq previous (get-buffer-process buffer))))
+      (user-error "A separate Cisco VPN command is running"))
+    (when wrike-connect--refresh-timer
+      (cancel-timer wrike-connect--refresh-timer)
+      (setq wrike-connect--refresh-timer nil))
+    ;; Invalidate the sentinel before deleting the old process.
+    (setq wrike-connect--process nil)
+    (when (process-live-p previous)
+      (delete-process previous))
+    (mijn-cisco-vpn-disconnect)
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (let ((inhibit-read-only t))
+          (erase-buffer))))))
 
 (defvar-local wrike-connect--vpn-prompt-step 0)
 (defvar-local wrike-connect--vpn-prompt-output "")
@@ -407,30 +444,56 @@ With prefix argument RECONFIGURE, choose the GUI/terminal profile again."
         region
       (mijn-cisco-vpn--read-host))))
 
+(defun wrike-connect--stalled-p (process)
+  "Check whether PROCESS returned to the Cisco prompt before login."
+  (and (eq process wrike-connect--process)
+       (process-live-p process)
+       (buffer-live-p (process-buffer process))
+       (with-current-buffer (process-buffer process)
+         (and (zerop wrike-connect--vpn-prompt-step)
+              (string-match-p
+               (rx "contacting host " (+ nonl) " for login information"
+                   (* anything) "Ready to connect."
+                   (* (any space ">")) "VPN>" (* space) string-end)
+               wrike-connect--vpn-prompt-output)
+              (not (string-match-p "Username:" wrike-connect--vpn-prompt-output))))))
+
+(defun wrike-connect--check-startup (process host retry)
+  "Retry HOST once if Cisco auto-selection stalled PROCESS before login."
+  (when (wrike-connect--stalled-p process)
+    (if retry
+        (progn
+          (message "Cisco returned to VPN> before login. Retrying once")
+          (wrike-connect--start host nil))
+      (setq wrike-connect--process nil)
+      (delete-process process)
+      (message "Cisco stalled twice before login. Run M-x wrike-connect to try again"))))
+
 ;;;###autoload
 (defun wrike-connect (host)
   "Connect to Cisco VPN HOST and then refresh Wrike tokens.
-HOST is ignored when the VPN is already connected; in that case the
-token refresh starts right away.  Otherwise the refresh starts once the
-Cisco Secure Client command finishes and reports a connected tunnel.
+Each call cancels the previous Wrike attempt and disconnects any active
+Cisco tunnel before connecting.  Refresh tokens only after Cisco confirms
+the new connection.  Retry once if Cisco returns to VPN> before login.
 Nonempty WRIKE_WG_LOGIN and WRIKE_WG_PASSWORD environment variables answer
 the first two VPN prompts; missing values are requested interactively.
 Nonempty WRIKE_WG_REGION selects the Cisco host without prompting.
 The Okta Verify Push choice is always answered with 1."
-  (interactive
-   (list (unless (mijn-cisco-vpn-connected-p) (wrike-connect--read-host))))
-  (if (mijn-cisco-vpn-connected-p)
-      (progn
-        (message "Cisco VPN already connected")
-        (wrike-connect--refresh))
-    (let* ((buffer (mijn-cisco-vpn-connect host #'wrike-connect--setup-vpn-prompts))
-           (process (get-buffer-process buffer)))
-      (unless process
-        (user-error "Cisco VPN process did not start"))
-      (add-function :after (process-sentinel process)
-                    (lambda (proc _event)
-                      (unless (process-live-p proc)
-                        (wrike-connect--after-vpn)))))))
+  (interactive (list (wrike-connect--read-host)))
+  (unless (and (stringp host) (not (string-blank-p host)))
+    (user-error "Cisco VPN host is required"))
+  (wrike-connect--start host t))
+
+(defun wrike-connect--start (host retry)
+  "Start a clean connection to HOST, allowing one retry when RETRY is set."
+  (wrike-connect--reset)
+  (let* ((buffer (mijn-cisco-vpn-connect host #'wrike-connect--setup-vpn-prompts))
+         (process (get-buffer-process buffer)))
+    (unless process
+      (user-error "Cisco VPN process did not start"))
+    (setq wrike-connect--process process)
+    (add-function :after (process-sentinel process) #'wrike-connect--after-vpn)
+    (run-at-time 10 nil #'wrike-connect--check-startup process host retry)))
 
 (provide 'wrike)
 ;;; wrike.el ends here
