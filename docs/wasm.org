@@ -1,0 +1,105 @@
+#+title: Where WebAssembly helps this Emacs configuration
+#+date: 2026-12-18
+
+* CSV indexing
+
+The [[file:../src/table-view-csv.el][CSV viewer]] used to split the entire input to inspect the first
+line, then parse every cell before displaying a row. A guest can scan
+UTF-8 in chunks and keep a record index. Emacs needs only the bounds
+of the visible page. Quoted newlines must stay inside their records.
+
+The exploratory prototype ran on macOS arm64 with Emacs 31.2 and
+wasm-runtime 0.6.0.0.20261217.0. Median milliseconds over 11 trials
+with synthetic six-column files follow. The full parser creates every
+field. The other paths index the input and parse the header and first
+50 records. Only the two paged paths perform equivalent work.
+
+| Data rows | Input           | Full Lisp parse | Paged Lisp | Reused guest | Fresh guest |
+|-----------+-----------------+-----------------+------------+--------------+-------------|
+|       500 | Plain           |           0.595 |      0.253 |        0.147 |       1.199 |
+|       500 | Quoted          |           1.709 |      0.895 |        0.530 |       1.551 |
+|     10000 | Plain           |          12.726 |      3.495 |        0.879 |       1.865 |
+|     10000 | Quoted          |          34.764 |     14.102 |        6.296 |       7.237 |
+
+The quoted rows included Unicode, escaped quotes, CRLF and embedded
+newlines. The prototype checked row counts and first-page contents.
+It included UTF-8 transfer but excluded delimiter selection, type
+inference, rendering, sorting and filtering. The first packaged runtime
+call took 83.7 ms in the final run. A single 460 KB input exhausted
+guest fuel. Bounded chunks completed with the default limits.
+
+* Table view
+
+At table-view 0.15.0 the installed renderer matches checkout 63bb5a6.
+Its fifth =table-view-display= argument accepts a page producer. The
+producer must sort and filter across the full dataset and preserve row
+IDs across pages. Keep display properties, links, marks and incremental
+rendering in Emacs. Rows that remain unchanged can be reused by identity.
+
+For large resident datasets, measure repeated filtering and stable
+multi-column sorting on a persistent index. Test null ordering, numeric
+values, Unicode case handling and custom Lisp comparators. Include the
+cost of encoding rows, patches, returning row IDs and drawing the page.
+Producers that already own the bytes can avoid serializing Lisp rows.
+A producer with a remote query API can push the same work to its server.
+
+The [[https://github.com/rails-to-cosmos/table-view/blob/63bb5a6/docs/proposals/native-accelerator.org][historical Rust prototype]] measured 100,000 rows. Numeric sorting
+took 632 ms in Lisp and 15 ms in Rust. Filtering took 5,450 ms and
+23 ms respectively. These figures describe a different engine and
+workload. The Emacs bridge was retired. A shared WebAssembly backend
+needs its own measurements before adoption.
+
+* Other candidates
+
+| Component | Recommendation |
+|-----------+----------------|
+| [[file:../src/mijn-dired.el][Dired]] | Try a single character lookup pass before moving bulk transliteration across the runtime boundary. Keep file operations in Emacs. |
+| [[file:../src/mijn-org.el][Markdown tables]] | Profile separator scanning on large documents. Preserve Emacs display widths and text properties. |
+| [[file:../src/mijn-package-usage.el][Package usage]] | Group events by package once to avoid rescanning all events per package. |
+| [[file:../src/ray-cluster.el][Ray]] | Address synchronous HTTP latency first. JSON parsing already uses Emacs primitives. |
+| [[file:../src/parquet-mode/parquet-mode.el][Parquet]] | Retain lazy pagination and the existing native Polars path. |
+| [[file:../src/network-manager/network-manager.el][Network Manager]], [[file:../src/xrandr.el][XRandR]], [[file:../src/wrike.el][Wrike]] | External processes and I/O dominate the design. Keep orchestration in Lisp. |
+
+Only the CSV prototype was timed in this survey. The other judgments
+come from inspecting the configuration at b569686 and its callers.
+
+* Measurements of table-view itself
+
+On the same Mac, a separate batch test called table-view 0.15.0's local
+sort and filter functions on 10,000 rows with three columns. Nine trials
+used a fixed permutation of numeric strings, zero-padded city names and
+a tag matching every tenth row. Sorting used a fresh list spine each
+time. The first filter built the display text cache. The second reused
+it. Times exclude rendering, startup and table construction.
+
+| Median milliseconds   | Installed Lisp source | Byte-compiled Lisp |
+|-----------------------+-----------------------+--------------------|
+| Numeric sort          |                74.134 |             15.755 |
+| String sort           |                78.164 |             18.056 |
+| First filter          |                75.956 |             17.673 |
+| Repeated filter       |                 4.080 |              2.092 |
+
+Prioritize byte compilation and the existing display cache for ordinary
+tables. For a shared accelerator, test repeated sorts on larger datasets
+that already have a persistent index. Budget for copying the permutation
+back or paging by stable ID. A single whole-table call can block the
+editor or exhaust fuel, so bound the work per call and measure UI latency.
+The renderer and public table-view package remain unchanged.
+
+* Using csv-wasm
+
+The [[file:../init.el][configuration]] adds [[file:../packages/csv-wasm/README.org][packages/csv-wasm]] to the load path.
+Keep =csv-index.wat= beside =csv-wasm.el= and use wasm-runtime
+0.7 or later to assemble the guest in memory. The [[file:../src/table-view-csv.el][CSV adapter]] tries
+indexing at 256 KiB by default and uses the eager Lisp viewer if it
+cannot open the index. See the [[file:../packages/csv-wasm/docs/system-design/2026-12-18-wat-distribution-system-design.md][guest distribution walkthrough]].
+This threshold is a conservative starting point based on the 290 KB
+plain fixture and the cost of first use. Set =table-view-csv-wasm-threshold=
+to nil to force eager Lisp or zero to exercise indexing on small files.
+
+Open a CSV or TSV normally, or use =C-x y c=. In a paged view,
+=M-x table-view-next-page= moves forward. Sorting and filtering
+materialize all rows in Lisp on demand, then cache the last query.
+File-backed views rebuild on =g=. Changing modes or killing the buffer
+releases the index. The [[file:../packages/csv-wasm/docs/perf/open.org][integrated benchmark]] covers the first rendered
+page and reports the one-time load cost separately.

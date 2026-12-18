@@ -9,11 +9,10 @@
 ;;   M-x table-view-csv-find-file  prompt for a file and view it
 ;;   M-x table-view-csv-view-buffer  view the current buffer
 ;;
-;; The delimiter is sniffed from the first line (comma / tab / semicolon).  The
+;; The delimiter is sniffed from the first record (comma / tab / semicolon).  The
 ;; first row is treated as a header (see `table-view-csv-header'); columns whose
-;; every value parses as a number get numeric sorting and right alignment.  A CSV
-;; at/above `table-view-native-threshold' rows loads `table-view-native' on demand
-;; (when installed) and hands off to the Rust backend; small CSVs never load it.
+;; every value parses as a number get numeric sorting and right alignment.
+;; Large inputs can use a WebAssembly index for offset paging.
 
 ;;; Code:
 
@@ -27,15 +26,31 @@
 (defcustom table-view-csv-header t
   "When non-nil, treat the first row as a header of column names." :type 'boolean)
 
+(defcustom table-view-csv-wasm-threshold (* 256 1024)
+  "Minimum input bytes for indexed paging, or nil to always use Lisp."
+  :type '(choice (const nil) natnum))
+
+(declare-function csv-wasm-open "csv-wasm" (text separator &optional header))
+(declare-function csv-wasm-close "csv-wasm" (index))
+(declare-function csv-wasm-index-count "csv-wasm" (index))
+(declare-function csv-wasm-index-columns "csv-wasm" (index))
+(declare-function csv-wasm-numeric-p "csv-wasm" (index column))
+(declare-function csv-wasm-slice "csv-wasm" (index offset limit))
+
 ;;; Parsing
 
 (defun table-view-csv--sniff (text)
-  "Guess the delimiter character of TEXT from its first line."
-  (let ((line (car (split-string text "\n" t)))
-        (best ?,) (bestn -1))
-    (dolist (c '(?, ?\t ?\;) best)
-      (let ((n (cl-count c (or line ""))))
-        (when (> n bestn) (setq bestn n best c))))))
+  "Count unquoted separators in the first nonempty record of TEXT."
+  (let ((i (or (string-match "[^\r\n]" text) 0))
+        (counts (list (cons ?, 0) (cons ?\t 0) (cons ?\; 0)))
+        quoted)
+    (while (and (setq i (string-match "[\"\n,\t;]" text i))
+                (or quoted (/= (aref text i) ?\n)))
+      (let ((char (aref text i)))
+        (cond ((= char ?\") (setq quoted (not quoted)))
+              ((not quoted) (cl-incf (cdr (assq char counts))))))
+      (cl-incf i))
+    (car (cl-reduce (lambda (a b) (if (> (cdr b) (cdr a)) b a)) counts))))
 
 (defun table-view-csv--parse (text sep)
   "Parse TEXT as delimiter-SEP CSV into a list of records (lists of fields).
@@ -79,36 +94,112 @@ honours quoted fields, \"\"-escaped quotes, and separators/newlines in quotes."
 
 ;;; Display
 
-(defun table-view-csv--display (name text &optional buffer)
-  "Render TEXT (CSV) as a table-view titled NAME, into BUFFER or a *csv:* buffer."
-  (let* ((sep (table-view-csv--sniff text))
-         (records (cl-remove-if (lambda (r) (equal r '(""))) (table-view-csv--parse text sep)))
-         (_ (unless records (user-error "No CSV rows to display")))
-         (header (and table-view-csv-header (car records)))
-         (data (if table-view-csv-header (cdr records) records))
-         (ncol (apply #'max 0 (mapcar #'length records)))
-         (keys (cl-loop for i below ncol collect (format "c%d" i)))
-         (columns
-          (cl-loop for i below ncol collect
-                   (append `((key . ,(nth i keys))
-                             (header . ,(let ((h (and header (nth i header))))
-                                          (if (and h (not (string-empty-p h))) h
-                                            (format "col%d" (1+ i))))))
-                           (when (table-view-csv--numeric-col-p data i)
+(defun table-view-csv--records (text sep)
+  (cl-remove-if (lambda (r) (equal r '(""))) (table-view-csv--parse text sep)))
+
+(defun table-view-csv--rows (records keys offset)
+  (cl-loop for fields in records for id from offset collect
+           `((id . ,(number-to-string id))
+             (cells . ,(cl-loop for key in keys
+                                collect (cons key (or (pop fields) "")))))))
+
+(defun table-view-csv--columns (keys header numeric)
+  (cl-loop for key in keys for i from 0
+           for label = (pop header)
+           collect (append `((key . ,(symbol-name key))
+                             (header . ,(if (and label (not (string-empty-p label)))
+                                            label (format "col%d" (1+ i)))))
+                           (when (funcall numeric i)
                              '((type . "number") (align . "right"))))))
-         (rows
-          (cl-loop for r in data for n from 0 collect
-                   `((id . ,(number-to-string n))
-                     (cells . ,(cl-loop for i below ncol
-                                        collect (cons (intern (nth i keys)) (or (nth i r) "")))))))
-         (spec `((title . ,name) (columns . ,columns) (rows . ,rows))))
-    ;; A large CSV pulls in the native backend (when installed) so
-    ;; `table-view-display's seam can hand it to the Rust engine; small CSVs
-    ;; never load it.
-    (when (and (bound-and-true-p table-view-native-threshold)
-               (>= (length rows) table-view-native-threshold))
-      (require 'table-view-native nil t))
-    (table-view-display (or buffer (format "*csv: %s*" name)) spec nil)))
+
+(defun table-view-csv--open-index (text sep)
+  (when (and table-view-csv-wasm-threshold
+             (>= (string-bytes text) table-view-csv-wasm-threshold)
+             (fboundp 'table-view-set-page))
+    (condition-case err
+        (when (require 'csv-wasm nil t)
+          (csv-wasm-open text sep table-view-csv-header))
+      (error (message "CSV index unavailable, using Lisp (%s)" (error-message-string err))
+             nil))))
+
+(defun table-view-csv--query (rows sort filter)
+  "Apply table-view's local ordering and filtering to all ROWS."
+  (let ((table-view--rows rows)
+        (table-view--page-fn nil)
+        (table-view--sort-keys sort)
+        (table-view--sorted nil)
+        (table-view--filter filter)
+        (table-view--narrowed nil)
+        (table-view--filter-text-cache nil))
+    (when sort (table-view--sort-rows))
+    (vconcat (table-view--visible-rows))))
+
+(defun table-view-csv--producer (index sep keys skip)
+  "Make a page producer with a cache for the last full-table query."
+  (let ((total (- (csv-wasm-index-count index) skip))
+        query matches)
+    (cl-labels ((read-rows (offset limit)
+                  (table-view-csv--rows
+                   (table-view-csv--records
+                    (csv-wasm-slice index (+ skip offset) limit) sep)
+                   keys offset)))
+      (lambda (request)
+        (let* ((buf (plist-get request :buffer))
+               (offset (plist-get request :offset))
+               (limit (plist-get request :limit))
+               (sort (plist-get request :sort))
+               (filter (plist-get request :filter))
+               (key (and (or sort filter) (list sort filter table-view--spec))))
+          (condition-case err
+              (progn
+                (unless (equal query key)
+                  (setq matches (and key (table-view-csv--query (read-rows 0 total) sort filter))
+                        query (copy-tree key)))
+                (if matches
+                    (let ((n (length matches)))
+                      (table-view-set-page
+                       buf (append (seq-subseq matches (min offset n) (min (+ offset limit) n)) nil)
+                       :total n))
+                  (table-view-set-page buf (read-rows offset limit) :total total)))
+            (error (table-view-page-error buf (error-message-string err)))))))))
+
+(defvar-local table-view-csv--index nil)
+
+(defun table-view-csv--close ()
+  (when table-view-csv--index
+    (csv-wasm-close table-view-csv--index)
+    (setq table-view-csv--index nil)))
+
+(defun table-view-csv--display (name text &optional buffer)
+  "Render TEXT as a table named NAME in BUFFER."
+  (let* ((sep (table-view-csv--sniff text))
+         (index (table-view-csv--open-index text sep))
+         (target (or buffer (format "*csv: %s*" name))))
+    (unwind-protect
+        (let* ((records (table-view-csv--records
+                         (if index (csv-wasm-slice index 0 1) text) sep))
+               (_ (unless records (user-error "No CSV rows to display")))
+               (header (and table-view-csv-header (car records)))
+               (data (if header (cdr records) records))
+               (width (if index (csv-wasm-index-columns index)
+                        (cl-loop for row in records maximize (length row))))
+               (keys (cl-loop for i below width collect (intern (format "c%d" i))))
+               (columns (table-view-csv--columns
+                         keys header (lambda (i) (if index (csv-wasm-numeric-p index i)
+                                                 (table-view-csv--numeric-col-p data i)))))
+               (spec `((title . ,name) (columns . ,columns))))
+          (if (not index)
+              (table-view-display target
+                                  (cons (cons 'rows (table-view-csv--rows data keys 0)) spec) nil)
+            (let* ((producer (table-view-csv--producer index sep keys (if header 1 0)))
+                   (buf (table-view-display target spec nil nil producer)))
+              (with-current-buffer buf
+                (setq-local table-view-csv--index index)
+                (add-hook 'kill-buffer-hook #'table-view-csv--close nil t)
+                (add-hook 'change-major-mode-hook #'table-view-csv--close nil t)
+                (setq index nil))
+              buf)))
+      (when index (csv-wasm-close index)))))
 
 ;;; Auto-mode: view a visited CSV file in place
 

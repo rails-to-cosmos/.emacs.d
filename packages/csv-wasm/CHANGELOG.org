@@ -1,0 +1,9 @@
+#+title: csv-wasm changelog
+
+* Unreleased
+
+- Distribute the generated =csv-index.wat= and require wasm-runtime 0.7
+  or later to assemble it in memory.
+- Use =make refresh-wat= to rebuild from =src/index.c= and =make check-wat=
+  to verify exact reproduction. The package tests still run with Emacs
+  and an installed runtime alone.

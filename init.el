@@ -88,7 +88,8 @@
 
 (remove-hook 'pre-command-hook 'overwrite-mode)
 
-(let ((paths '("src" "src/network-manager" "src/parquet-mode" "packages")))
+(let ((paths '("src" "src/network-manager" "src/parquet-mode" "packages"
+               "packages/csv-wasm")))
   (--map (cl-pushnew (f-join user-emacs-directory it) load-path) paths))
 (cl-pushnew (expand-file-name "~/sync/stuff/lab/modules/repos/emacs") load-path)
 
@@ -194,9 +195,7 @@
             (add-to-list 'auto-mode-alist '("\\.tsv\\'" . table-view-csv-mode))
             (global-set-key (kbd "C-x y c") #'table-view-csv)))
 
-;; Optional Rust backend: installed but not loaded until a large table (e.g. a
-;; big CSV) requires it -- then `table-view-display' routes to it, or recommends
-;; building its binary (M-x table-view-native-compile).
+;; Keep the legacy Rust commands available for explicit use.
 (up table-view-native
   :defer t
   :commands (table-view-native-display table-view-native-compile))

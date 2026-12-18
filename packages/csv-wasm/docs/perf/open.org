@@ -1,0 +1,66 @@
+#+title: Time to first CSV page, 18 December 2026
+
+The [[file:open.el][benchmark]] compares the eager Lisp viewer with the indexed viewer.
+It calls the same CSV display function with the index disabled or
+forced on. The timer starts with an in-memory string and ends when
+table-view returns after filling the buffer. It includes delimiter
+selection, column inference, a new guest instance for each indexed view,
+row construction and batch Emacs rendering. It excludes file I/O, GUI
+redisplay, subsequent queries and buffer teardown.
+
+* Binary and text guests on wasm-runtime 0.7
+
+| Workload                        | Binary (ms) | WAT (ms) | Difference (ms) |
+|---------------------------------+-------------+----------+-----------------|
+| Load, width call and unload     |      2.9567 |   3.2153 |          0.2586 |
+| Plain, indexed first 50 rows    |      6.0310 |   6.3145 |          0.2835 |
+| Quoted, indexed first 50 rows   |     11.7645 |  12.0505 |          0.2860 |
+| First plain view in fresh Emacs |     89.1225 |  89.4560 |          0.3335 |
+
+Both variants used the same installed wasm-runtime 0.7.0.0.20261217.0
+on Apple Silicon macOS with Emacs 31.2 and table-view 0.15.0. The WAT
+was generated from the same stripped SDK 35.0 binary. The load test
+alternated format order and reports the median of 30 ten-cycle samples
+per format, expressed in milliseconds per cycle. Each cycle loads a
+guest, checks that the new index has zero columns and unloads it.
+
+Each format ran the 10,000-row page benchmark in two fresh Emacs
+processes, with the adapter, table renderer and index wrappers
+byte-compiled. The warm page medians use seven runs per process after
+the fixture's first run. The first plain view includes runtime startup
+and has only two samples per format.
+
+* Historical results with the binary guest
+
+| 10,000 data rows | UTF-8 bytes | Eager Lisp (ms) | Indexed first 50 (ms) |
+|------------------+-------------+-----------------+-----------------------|
+| Plain            |      290035 |         196.756 |                 6.082 |
+| Quoted multiline |      460035 |         223.946 |                11.562 |
+
+These are medians of seven alternating pairs after one warmup pair per
+fixture. The first indexed plain view took 89.188 ms including initial
+runtime loading. Each pair checked the column descriptions and first
+50 rows for equality, plus the total count and chosen backend. The eager
+viewer constructs all rows. Paging avoids most of that work. This
+comparison measures the combined design change and cannot isolate the
+effect of WebAssembly alone.
+
+Measurements used Apple Silicon macOS, Emacs 31.2, wasm-runtime 0.6.0.0.20261217.0,
+table-view 0.15.0, WASI SDK 35.0 at =-O3=. The CSV adapter, index wrapper
+and table renderer were byte-compiled. The synthetic rows repeat the
+same six values. Sorting, filtering and peak memory were not measured.
+
+* Run with the distributed text guest
+
+From the package root, set =CONFIG= to the Emacs checkout containing the
+CSV adapter, =TABLE_VIEW= to the directory containing table-view.el and
+=RUNTIME_DIR= to an installed wasm-runtime 0.7 or later. Use temporary copies
+for compilation. This runs the same indexed-versus-eager workload with
+the WAT guest.
+
+#+begin_src sh
+work=$(mktemp -d)
+cp csv-wasm.el csv-index.wat "$CONFIG/src/table-view-csv.el" "$TABLE_VIEW/table-view.el" "$work/"
+emacs -Q --batch -L "$work" -L "$RUNTIME_DIR" -f batch-byte-compile "$work"/*.el
+emacs -Q --batch -L "$work" -L "$RUNTIME_DIR" -l docs/perf/open.el
+#+end_src

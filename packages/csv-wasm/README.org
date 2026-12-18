@@ -1,0 +1,72 @@
+#+title: csv-wasm
+
+Build a row index for a CSV, TSV or semicolon-separated string in Emacs.
+The guest reads UTF-8 in 16 KiB chunks. It retains row offsets and column
+types. Emacs keeps the encoded snapshot and decodes each requested slice.
+
+* Try it
+
+Use Emacs 29.1 or later with [[https://github.com/rails-to-cosmos/wasm-runtime][wasm-runtime]] 0.7 or later. Put this directory
+on =load-path= with =csv-index.wat= beside =csv-wasm.el=. The runtime
+assembles the supplied guest in memory without a local compiler.
+
+#+begin_src emacs-lisp
+(require 'csv-wasm)
+(let ((index (csv-wasm-open "id,city\n1,Amsterdam\n2,\"New\nYork\"" ?, t)))
+  (unwind-protect
+      (list (csv-wasm-index-count index)
+            (csv-wasm-index-columns index)
+            (csv-wasm-numeric-p index 0)
+            (csv-wasm-slice index 2 1))
+    (csv-wasm-close index)))
+#+end_src
+
+The result is =(3 2 t "2,\"New\nYork\"")=. The count includes the header.
+The third argument to =csv-wasm-open= excludes it from type inference.
+An index represents one snapshot. Close it before replacing the snapshot.
+
+* Using the index
+
+Offsets and columns start at zero. A slice contains original CSV text.
+A newline inside a quoted field stays inside the record. Doubled quotes
+escape a quote. Blank single-field records are skipped in the index,
+but intervening blank lines can remain in slices. Ignore those when
+parsing the returned text. Use LF or CRLF record endings.
+
+Numeric columns accept signed decimals, optional exponents and surrounding
+whitespace. Empty values are ignored. A column needs at least one number.
+
+The guest allows 1,048,576 records, 1,024 columns and up to 2,147,483,647
+encoded bytes. Each instance reserves about 4 MiB of linear memory.
+The runtime's store limits and available Emacs memory also apply. An
+unclosed quote signals an error. This indexer assumes conventional CSV
+quoting and performs no strict syntax validation.
+
+The Emacs configuration supplies the optional table-view adapter and eager
+Lisp fallback. See [[file:docs/perf/open.org][first-page measurements]].
+
+* Build and test
+
+Run the tests from this configuration with the installed wasm-runtime.
+To test another build, set =RUNTIME_DIR= to its directory.
+
+#+begin_src sh
+make -C packages/csv-wasm check
+#+end_src
+
+From =packages/csv-wasm=, edit =src/index.c= to change the guest. The release build uses WASI SDK
+35.0 (Clang 23.1.6-wasi-sdk, LLVM 5b10d2d74929) and WABT 1.0.42.
+The build looks for =wasm32-wasip1-clang= and =wasm2wat= on =PATH=,
+then in =~/.local/opt/wasi-sdk-35.0/bin= and =~/.local/opt/wabt-1.0.42/bin=.
+For other locations, set =WASI_SDK= to the SDK root or =WASI_CC= to the
+compiler executable. Set =WASM2WAT= to the converter executable.
+
+#+begin_src sh
+make build
+make check-wat
+#+end_src
+
+=make= and =make refresh-wat= run the same build.
+=make check-wat= compares a fresh build to the supplied WAT byte for
+byte and fails if it is missing or
+differs. Run it before distributing a copy. See the [[file:docs/index.org][documentation index]].
