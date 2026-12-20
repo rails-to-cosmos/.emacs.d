@@ -204,6 +204,7 @@
   :demand t
   :bind (("C-x j" . org-glance-transient))
   :custom ((org-glance-directory (expand-file-name "~/sync/views"))
+           (org-glance-change-log-pilot-directory org-glance-directory)
            (org-glance-plugins '(llm)))
   :ensure org-glance-llm
   :config (org-glance-init))
