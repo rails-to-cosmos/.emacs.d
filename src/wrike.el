@@ -3,8 +3,8 @@
 ;; Package-Requires: ((emacs "28.1"))
 
 ;;; Commentary:
-;; M-x wrike-token-refresh updates the Wrike tokens; no Node.js package is
-;; required.  M-x wrike-connect brings up the Cisco VPN first.
+;; M-x wrike-connect brings up the Cisco VPN and refreshes Wrike tokens.
+;; No Node.js package is required.
 
 ;;; Code:
 
@@ -189,21 +189,6 @@
               (< (string-to-number (match-string 1 name)) 18)))
        (directory-files dir nil "\\`v[0-9]+\\.")))))
 
-;;;###autoload
-;; (defun wrike-token-refresh-status ()
-;;   "Show tracked Wrike token expiry without exposing token values."
-;;   (interactive)
-;;   (let ((state (wrike-token-refresh--json-file wrike-token-refresh-state-file)))
-;;     (with-help-window "*Wrike token status*"
-;;       (princ "Wrike token status\n\n")
-;;       (dolist (token wrike-token-refresh--tokens)
-;;         (princ (format "%s (%s): %s\n"
-;;                        (nth 2 token) (nth 1 token)
-;;                        (wrike-token-refresh--status token state))))
-;;       (when-let* ((old (wrike-token-refresh--old-node-versions)))
-;;         (princ (format "\nPre-18 nvm Node versions may break Claude Desktop MCP servers: %s\n"
-;;                        (string-join old ", ")))))))
-
 (defun wrike-token-refresh--profile (config reconfigure)
   (let* ((stored (gethash "profile" config))
          (migrated (pcase stored
@@ -272,12 +257,10 @@
     (unless (wrike-token-refresh--call "open" "-a" "Claude")
       (display-warning 'wrike-token-refresh "Could not relaunch Claude Desktop"))))
 
-;;;###autoload
 (defun wrike-token-refresh (&optional reconfigure)
-  "Interactively refresh Wrike tokens and update the environment.
+  "Refresh Wrike tokens and update the environment.
 Declining a token page skips entry and keeps any saved value.
-With prefix argument RECONFIGURE, choose the GUI/terminal profile again."
-  (interactive "P")
+When RECONFIGURE is non-nil, choose the GUI/terminal profile again."
   (let* ((config (wrike-token-refresh--json-file wrike-token-refresh-config-file))
          (state (wrike-token-refresh--json-file wrike-token-refresh-state-file))
          (profile (wrike-token-refresh--profile config reconfigure))
@@ -352,7 +335,7 @@ With prefix argument RECONFIGURE, choose the GUI/terminal profile again."
 
 (defun wrike-connect--refresh ()
   (condition-case err
-      (call-interactively #'wrike-token-refresh)
+      (wrike-token-refresh)
     (quit (message "Wrike token refresh cancelled"))
     (error (message "Wrike token refresh failed: %s" (error-message-string err)))))
 

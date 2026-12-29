@@ -276,7 +276,7 @@
           (should (= #o600 (file-modes file))))
       (delete-directory dir t))))
 
-(ert-deftest wrike-token-refresh-interactive-flow ()
+(ert-deftest wrike-token-refresh-flow ()
   (let* ((dir (make-temp-file "wrike-token-test-" t))
          (wrike-token-refresh-config-file (expand-file-name "config.json" dir))
          (wrike-token-refresh-state-file (expand-file-name "state.json" dir))
